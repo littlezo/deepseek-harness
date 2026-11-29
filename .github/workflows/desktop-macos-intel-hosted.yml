@@ -1,0 +1,97 @@
+name: Package Desktop · macOS · Intel · hosted
+
+# Fork-only workflow. Upstream's macos-intel-package.yml runs on the self-hosted
+# `dsh-mac-package-trial` runner and needs Apple signing and notarization credentials,
+# neither of which exists on a fork. This workflow builds the same mac-x64 target on a
+# GitHub-hosted Intel macOS runner without signing, so the DMG is installable for local
+# evaluation only: it cannot be published, and macOS Gatekeeper quarantines it on first open.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '打包源码：本仓库内的分支名，默认为 master'
+        type: string
+        default: master
+        required: true
+      runner:
+        description: 'GitHub 托管的 Intel macOS runner 标签'
+        type: choice
+        options: [macos-15-intel, macos-26-intel]
+        default: macos-15-intel
+        required: true
+      build_version:
+        description: '可选构建版本号：留空使用产品版本；填写时须以产品版本为前缀'
+        type: string
+        default: ''
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-macos-intel-hosted
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      DSH_DESKTOP_TARGET_PLATFORM: darwin
+      DSH_DESKTOP_TARGET_ARCH: x64
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 1
+
+      - name: Check the runner architecture
+        run: test "$(uname -m)" = x86_64
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check packaging configuration and toolchain
+        run: pnpm run package:desktop:mac:x64:unsigned -- --check
+
+      - name: Build unsigned Intel installers
+        env:
+          BUILD_VERSION: ${{ inputs.build_version }}
+        run: |
+          args=()
+          if [[ -n "$BUILD_VERSION" ]]; then args+=(--build-version "$BUILD_VERSION"); fi
+          pnpm run package:desktop:mac:x64:unsigned -- "${args[@]}"
+
+      - name: Retain DMG and update ZIP
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: dsh-desktop-mac-x64-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts/*
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Retain packaging diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: desktop-macos-x64-packaging-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/desktop/.desktop-build/packaging-runs/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14

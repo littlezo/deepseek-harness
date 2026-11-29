@@ -1,0 +1,68 @@
+name: Sync upstream · deepseek-ai/deepseek-harness
+
+# Fork-only workflow. Merges deepseek-ai/deepseek-harness into this fork on a schedule and keeps
+# fork-only files, including desktop-macos-intel-hosted.yml, unchanged; upstream never edits them,
+# so the merge only conflicts if a fork-only commit also edits an upstream-owned file.
+# Scheduled workflows are disabled by default in forks: enable this one once from the Actions tab.
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      build_after_sync:
+        description: '同步到新提交后触发 Intel 打包工作流'
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UPSTREAM_REPOSITORY: deepseek-ai/deepseek-harness
+      TARGET_BRANCH: master
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge upstream into this fork
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream "$TARGET_BRANCH"
+          upstream_sha=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo 'updated=false' >> "$GITHUB_OUTPUT"
+            echo "Already contains ${UPSTREAM_REPOSITORY}@${upstream_sha:0:12}."
+            exit 0
+          fi
+          echo "Merging ${UPSTREAM_REPOSITORY}@${upstream_sha:0:12}."
+          if ! git merge --no-edit "$upstream_sha"; then
+            git merge --abort || true
+            echo '::error::Upstream merge conflicts; resolve them on a local clone, then push.'
+            exit 1
+          fi
+          git push origin "HEAD:${TARGET_BRANCH}"
+          echo 'updated=true' >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger the Intel packaging workflow
+        if: ${{ steps.sync.outputs.updated == 'true' && inputs.build_after_sync }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run desktop-macos-intel-hosted.yml --ref "${TARGET_BRANCH}"
